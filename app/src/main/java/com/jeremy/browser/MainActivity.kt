@@ -1,11 +1,12 @@
 package com.jeremy.browser
 
-import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.util.Patterns
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -14,14 +15,17 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Extension
+import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Layers
-import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
@@ -34,9 +38,19 @@ import com.jeremy.browser.tabs.TabSwitcherBottomSheet
 import com.jeremy.browser.tabs.TabViewModel
 import com.jeremy.browser.update.UpdateDialog
 import com.jeremy.browser.update.UpdateViewModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import org.mozilla.geckoview.AllowOrDeny
+import org.mozilla.geckoview.GeckoResult
 import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoView
+import org.mozilla.geckoview.WebExtension
+import org.mozilla.geckoview.WebExtensionController
+import java.io.File
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 class MainActivity : ComponentActivity() {
     private lateinit var geckoRuntime: GeckoRuntime
@@ -55,7 +69,6 @@ class MainActivity : ComponentActivity() {
                 ) {
                     BrowserScreen(
                         runtime = geckoRuntime,
-                        activity = this,
                         historyDao = historyDao
                     )
                 }
@@ -64,26 +77,125 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private data class ExtensionInstallPrompt(
+    val name: String,
+    val permissions: List<String>,
+    val origins: List<String>,
+    val onDecision: (Boolean) -> Unit
+)
+
+private suspend fun <T> GeckoResult<T>.awaitResult(): T =
+    suspendCancellableCoroutine { continuation ->
+        then(
+            { value ->
+                if (continuation.isActive) {
+                    continuation.resume(value as T)
+                }
+                GeckoResult<Void>()
+            },
+            { error ->
+                if (continuation.isActive) {
+                    continuation.resumeWithException(
+                        error ?: IllegalStateException("GeckoResult completed with error")
+                    )
+                }
+                GeckoResult<Void>()
+            }
+        )
+    }
+
+private fun copyXpiToAppStorage(context: android.content.Context, uri: Uri): File {
+    val extensionsDir = File(context.filesDir, "extensions").apply { mkdirs() }
+    val rawName = uri.lastPathSegment?.substringAfterLast('/')?.substringAfterLast(':') ?: "extension.xpi"
+    val cleanName = if (rawName.endsWith(".xpi", ignoreCase = true)) rawName else "$rawName.xpi"
+    val targetFile = File(extensionsDir, cleanName)
+    context.contentResolver.openInputStream(uri)?.use { input ->
+        targetFile.outputStream().use { output ->
+            input.copyTo(output)
+        }
+    } ?: error("Unable to read selected .xpi file")
+    return targetFile
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BrowserScreen(
     runtime: GeckoRuntime,
-    activity: ComponentActivity,
     historyDao: HistoryDao,
     updateViewModel: UpdateViewModel = viewModel(),
     tabViewModel: TabViewModel = viewModel()
 ) {
+    val context = LocalContext.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val coroutineScope = rememberCoroutineScope()
 
     var showTabSwitcher by remember { mutableStateOf(false) }
-    var showSettingsDialog by remember { mutableStateOf(false) }
     var showHistoryDialog by remember { mutableStateOf(false) }
+    var showExtensionsDialog by remember { mutableStateOf(false) }
 
-    val context = activity.applicationContext
-    var proxyEnabled by remember { mutableStateOf(ProxySettingsManager.isEnabled(context)) }
-    var proxyHost by remember { mutableStateOf(ProxySettingsManager.getHost(context)) }
-    var proxyPort by remember { mutableStateOf(ProxySettingsManager.getPort(context).toString()) }
+    var installedExtensions by remember { mutableStateOf<List<WebExtension>>(emptyList()) }
+    var extensionStatus by remember { mutableStateOf<String?>(null) }
+    var loadingExtensions by remember { mutableStateOf(false) }
+    var pendingInstallPrompt by remember { mutableStateOf<ExtensionInstallPrompt?>(null) }
+
+    val controller = runtime.webExtensionController
+
+    suspend fun refreshExtensions() {
+        loadingExtensions = true
+        try {
+            installedExtensions = controller.list().awaitResult()
+            extensionStatus = null
+        } catch (e: Exception) {
+            extensionStatus = e.message ?: "Failed to load extensions"
+        } finally {
+            loadingExtensions = false
+        }
+    }
+
+    val xpiPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { pickedUri: Uri? ->
+        if (pickedUri != null) {
+            coroutineScope.launch {
+                loadingExtensions = true
+                try {
+                    val xpiFile = withContext(Dispatchers.IO) {
+                        copyXpiToAppStorage(context.applicationContext, pickedUri)
+                    }
+                    controller.install(Uri.fromFile(xpiFile).toString()).awaitResult()
+                    refreshExtensions()
+                    extensionStatus = "Installed ${xpiFile.name}"
+                } catch (e: Exception) {
+                    extensionStatus = e.message ?: "Extension install failed"
+                } finally {
+                    loadingExtensions = false
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(controller) {
+        controller.promptDelegate = object : WebExtensionController.PromptDelegate {
+            override fun onInstallPrompt(
+                extension: WebExtension,
+                permissions: Array<out String>?,
+                origins: Array<out String>?,
+                dataCollectionPermissions: Array<out String>?
+            ): GeckoResult<AllowOrDeny>? {
+                val decisionResult = GeckoResult<AllowOrDeny>()
+                pendingInstallPrompt = ExtensionInstallPrompt(
+                    name = extension.metaData?.name ?: extension.id,
+                    permissions = permissions?.toList().orEmpty(),
+                    origins = origins?.toList().orEmpty(),
+                    onDecision = { allowed ->
+                        decisionResult.complete(if (allowed) AllowOrDeny.ALLOW else AllowOrDeny.DENY)
+                    }
+                )
+                return decisionResult
+            }
+        }
+        refreshExtensions()
+    }
 
     // Initialize default tab on startup
     LaunchedEffect(Unit) {
@@ -148,6 +260,18 @@ fun BrowserScreen(
                             )
                         }
                     }
+                    // Extensions Button
+                    IconButton(
+                        onClick = {
+                            showExtensionsDialog = true
+                            coroutineScope.launch { refreshExtensions() }
+                        }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Extension,
+                            contentDescription = "Extensions"
+                        )
+                    }
                     // Check for Updates Button
                     IconButton(onClick = { updateViewModel.checkForUpdate() }) {
                         Icon(
@@ -160,14 +284,6 @@ fun BrowserScreen(
                         Icon(
                             imageVector = Icons.Default.History,
                             contentDescription = "Browsing History"
-                        )
-                    }
-                    // Proxy Settings Button
-                    IconButton(onClick = { showSettingsDialog = true }) {
-                        Icon(
-                            imageVector = Icons.Default.Settings,
-                            contentDescription = "Proxy Settings",
-                            tint = if (proxyEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
                         )
                     }
                 }
@@ -213,6 +329,167 @@ fun BrowserScreen(
             }
         }
 
+        // Extension Install Permission Dialog
+        pendingInstallPrompt?.let { prompt ->
+            AlertDialog(
+                onDismissRequest = {
+                    prompt.onDecision(false)
+                    pendingInstallPrompt = null
+                },
+                title = { Text("Install ${prompt.name}?") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (prompt.permissions.isNotEmpty()) {
+                            Text("Permissions: ${prompt.permissions.joinToString(", ")}")
+                        }
+                        if (prompt.origins.isNotEmpty()) {
+                            Text("Sites: ${prompt.origins.take(4).joinToString(", ")}")
+                        }
+                        if (prompt.permissions.isEmpty() && prompt.origins.isEmpty()) {
+                            Text("No extra permissions requested.")
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            prompt.onDecision(true)
+                            pendingInstallPrompt = null
+                        }
+                    ) {
+                        Text("Allow")
+                    }
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = {
+                            prompt.onDecision(false)
+                            pendingInstallPrompt = null
+                        }
+                    ) {
+                        Text("Deny")
+                    }
+                }
+            )
+        }
+
+        // Extensions Manager Dialog
+        if (showExtensionsDialog) {
+            AlertDialog(
+                onDismissRequest = { showExtensionsDialog = false },
+                title = { Text("Extensions") },
+                text = {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 180.dp, max = 360.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = { xpiPicker.launch("*/*") },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Default.FileOpen, contentDescription = null)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Install .xpi File")
+                        }
+
+                        extensionStatus?.let { status ->
+                            Text(
+                                text = status,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.secondary
+                            )
+                        }
+
+                        if (loadingExtensions) {
+                            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                CircularProgressIndicator()
+                            }
+                        } else if (installedExtensions.isEmpty()) {
+                            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                Text("No extensions installed.")
+                            }
+                        } else {
+                            LazyColumn(
+                                modifier = Modifier.fillMaxSize(),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                items(installedExtensions, key = { it.id }) { ext ->
+                                    val extName = ext.metaData?.name ?: ext.id
+                                    val extVersion = ext.metaData?.version
+                                    val extEnabled = ext.metaData?.enabled ?: true
+
+                                    Card(modifier = Modifier.fillMaxWidth()) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(extName, style = MaterialTheme.typography.bodyMedium)
+                                                if (!extVersion.isNullOrBlank()) {
+                                                    Text("v$extVersion", style = MaterialTheme.typography.bodySmall)
+                                                }
+                                            }
+                                            Switch(
+                                                checked = extEnabled,
+                                                onCheckedChange = { enabled ->
+                                                    coroutineScope.launch {
+                                                        try {
+                                                            if (enabled) {
+                                                                controller.enable(
+                                                                    ext,
+                                                                    WebExtensionController.EnableSource.USER
+                                                                ).awaitResult()
+                                                            } else {
+                                                                controller.disable(
+                                                                    ext,
+                                                                    WebExtensionController.EnableSource.USER
+                                                                ).awaitResult()
+                                                            }
+                                                            refreshExtensions()
+                                                        } catch (e: Exception) {
+                                                            extensionStatus = e.message ?: "Toggle failed"
+                                                        }
+                                                    }
+                                                }
+                                            )
+                                            IconButton(
+                                                onClick = {
+                                                    coroutineScope.launch {
+                                                        try {
+                                                            controller.uninstall(ext).awaitResult()
+                                                            refreshExtensions()
+                                                        } catch (e: Exception) {
+                                                            extensionStatus = e.message ?: "Uninstall failed"
+                                                        }
+                                                    }
+                                                }
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Delete,
+                                                    contentDescription = "Uninstall $extName",
+                                                    tint = MaterialTheme.colorScheme.error
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { showExtensionsDialog = false }) {
+                        Text("Close")
+                    }
+                }
+            )
+        }
+
         // Tab Switcher Bottom Sheet
         if (showTabSwitcher) {
             TabSwitcherBottomSheet(
@@ -236,65 +513,6 @@ fun BrowserScreen(
                 updateViewModel.dismiss()
             }
         )
-
-        // Proxy Settings Dialog
-        if (showSettingsDialog) {
-            AlertDialog(
-                onDismissRequest = { showSettingsDialog = false },
-                title = { Text("Proxy Settings (Orbot)") },
-                text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text("Enable SOCKS Proxy")
-                            Switch(
-                                checked = proxyEnabled,
-                                onCheckedChange = { proxyEnabled = it }
-                            )
-                        }
-                        OutlinedTextField(
-                            value = proxyHost,
-                            onValueChange = { proxyHost = it },
-                            label = { Text("Proxy Host") },
-                            singleLine = true,
-                            enabled = proxyEnabled
-                        )
-                        OutlinedTextField(
-                            value = proxyPort,
-                            onValueChange = { proxyPort = it },
-                            label = { Text("Proxy Port (e.g. 9050)") },
-                            singleLine = true,
-                            enabled = proxyEnabled
-                        )
-                    }
-                },
-                confirmButton = {
-                    TextButton(onClick = {
-                        val portInt = proxyPort.toIntOrNull() ?: 9050
-                        ProxySettingsManager.saveSettings(context, proxyEnabled, proxyHost, portInt)
-                        showSettingsDialog = false
-
-                        // Force full application process restart so GeckoRuntime re-initializes with proxy settings
-                        val packageManager = activity.packageManager
-                        val intent = packageManager.getLaunchIntentForPackage(activity.packageName)
-                        val componentName = intent?.component
-                        val restartIntent = Intent.makeRestartActivityTask(componentName)
-                        activity.startActivity(restartIntent)
-                        Runtime.getRuntime().exit(0)
-                    }) {
-                        Text("Save & Restart")
-                    }
-                },
-                dismissButton = {
-                    TextButton(onClick = { showSettingsDialog = false }) {
-                        Text("Cancel")
-                    }
-                }
-            )
-        }
 
         // History Dialog
         if (showHistoryDialog) {
